@@ -1,0 +1,230 @@
+#include <WiFi.h>
+#include <PubSubClient.h>
+#include <DHT.h>
+#include <LittleFS.h>
+
+// Sensor configuration
+#define DHT_PIN 4
+#define DHT_TYPE DHT22
+#define LED_PIN 2
+
+// WiFi credentials
+const char* WIFI_SSID = "YOUR_WIFI_NAME";
+const char* WIFI_PASSWORD = "YOUR_WIFI_PASSWORD";
+
+// MQTT configuration
+const char* MQTT_HOST = "test.mosquitto.org";
+const int MQTT_PORT = 1883;
+
+const char* MQTT_TOPIC =
+"upstartinterns/YOUR_NAME/room1/readings";
+
+// Timing
+const unsigned long SAMPLE_INTERVAL = 10000;
+const unsigned long WIFI_RETRY = 5000;
+const unsigned long MQTT_RETRY = 5000;
+
+// Offline storage
+const char* QUEUE_FILE = "/readings.jsonl";
+
+WiFiClient wifiClient;
+PubSubClient mqtt(wifiClient);
+DHT dht(DHT_PIN, DHT_TYPE);
+
+unsigned long lastSample = 0;
+unsigned long lastWifiAttempt = 0;
+unsigned long lastMqttAttempt = 0;
+
+// Save readings when offline
+void saveReading(String payload) {
+  File file = LittleFS.open(QUEUE_FILE, FILE_APPEND);
+
+  if (!file) {
+    Serial.println("Unable to save offline reading");
+    return;
+  }
+
+  file.println(payload);
+  file.close();
+
+  Serial.println("Reading saved offline");
+}
+
+// Publish stored readings after reconnecting
+bool publishStoredReading() {
+  File file = LittleFS.open(QUEUE_FILE, FILE_READ);
+
+  if (!file || file.size() == 0) {
+    if (file) file.close();
+    return false;
+  }
+
+  String firstLine = file.readStringUntil('\n');
+  String remaining = file.readString();
+
+  file.close();
+  firstLine.trim();
+
+  if (firstLine.length() == 0) {
+    return false;
+  }
+
+  if (!mqtt.publish(MQTT_TOPIC, firstLine.c_str())) {
+    Serial.println("Stored reading publish failed");
+    return false;
+  }
+
+  File output = LittleFS.open(QUEUE_FILE, FILE_WRITE);
+
+  if (!output) {
+    Serial.println("Unable to update offline queue");
+    return false;
+  }
+
+  if (remaining.length() > 0) {
+    output.print(remaining);
+  }
+
+  output.close();
+
+  Serial.println("Stored reading uploaded");
+  return true;
+}
+
+// Reconnect WiFi
+void reconnectWiFi() {
+  if (WiFi.status() == WL_CONNECTED) {
+    return;
+  }
+
+  unsigned long now = millis();
+
+  if (now - lastWifiAttempt < WIFI_RETRY) {
+    return;
+  }
+
+  lastWifiAttempt = now;
+
+  Serial.println("Connecting to WiFi...");
+
+  WiFi.mode(WIFI_STA);
+  WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
+}
+
+// Reconnect MQTT
+void reconnectMQTT() {
+  if (WiFi.status() != WL_CONNECTED ||
+      mqtt.connected()) {
+    return;
+  }
+
+  unsigned long now = millis();
+
+  if (now - lastMqttAttempt < MQTT_RETRY) {
+    return;
+  }
+
+  lastMqttAttempt = now;
+
+  String clientId = "ESP32-" +
+      String((uint32_t)ESP.getEfuseMac(), HEX);
+
+  Serial.println("Connecting to MQTT...");
+
+  if (mqtt.connect(clientId.c_str())) {
+    Serial.println("MQTT Connected!");
+  } else {
+    Serial.print("MQTT Failed: ");
+    Serial.println(mqtt.state());
+  }
+}
+
+// Read sensor and publish data
+void readSensor() {
+  float humidity = dht.readHumidity();
+  float temperature = dht.readTemperature();
+
+  if (isnan(humidity) || isnan(temperature)) {
+    Serial.println("Sensor reading failed");
+    return;
+  }
+
+  String payload =
+    "{\"temperature_c\":" + String(temperature, 1) +
+    ",\"humidity_percent\":" + String(humidity, 1) +
+    ",\"uptime_ms\":" + String(millis()) + "}";
+
+  Serial.println("New Sensor Reading:");
+  Serial.println(payload);
+
+  if (WiFi.status() == WL_CONNECTED &&
+      mqtt.connected()) {
+
+    if (mqtt.publish(MQTT_TOPIC, payload.c_str())) {
+      Serial.println("Data Published Successfully");
+    } else {
+      saveReading(payload);
+    }
+
+  } else {
+    saveReading(payload);
+  }
+}
+
+void setup() {
+  Serial.begin(115200);
+
+  pinMode(LED_PIN, OUTPUT);
+
+  dht.begin();
+
+  if (!LittleFS.begin(true)) {
+    Serial.println("LittleFS initialization failed!");
+
+    while (true) {
+      delay(1000);
+    }
+  }
+
+  mqtt.setServer(MQTT_HOST, MQTT_PORT);
+  mqtt.setBufferSize(512);
+
+  WiFi.mode(WIFI_STA);
+  WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
+
+  Serial.println("Network Connected Device Started");
+}
+
+void loop() {
+
+  // Maintain WiFi connection
+  reconnectWiFi();
+
+  // Maintain MQTT connection
+  reconnectMQTT();
+
+  if (mqtt.connected()) {
+
+    mqtt.loop();
+
+    // Upload buffered readings
+    while (publishStoredReading()) {
+      mqtt.loop();
+      delay(30);
+    }
+  }
+
+  // Take sensor readings every 10 seconds
+  unsigned long now = millis();
+
+  if (now - lastSample >= SAMPLE_INTERVAL) {
+    lastSample = now;
+    readSensor();
+  }
+
+  // LED indicates MQTT connection
+  digitalWrite(LED_PIN,
+    mqtt.connected() ? HIGH : LOW);
+
+  delay(10);
+}
